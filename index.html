@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VR Live Chat Bubbles</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#2a2440">
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#16121f;color:#eee;font:15px system-ui,sans-serif;overflow:hidden}
+#setup{position:fixed;left:12px;top:12px;max-width:340px;background:#2a2440ee;border:1px solid #6b5f95;border-radius:14px;padding:12px;z-index:5;max-height:92vh;overflow:auto}
+#setup h3{margin:0 0 8px}#setup label{display:block;font-size:12px;color:#b9b1d9;margin-top:8px}
+#setup input{width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #6b5f95;background:#1b1730;color:#fff}
+#setup button{margin-top:10px;padding:10px 14px;border:0;border-radius:10px;background:linear-gradient(90deg,#f3578f,#a96be8);color:#fff;font-weight:700}
+#vrbtn{margin-left:8px}small{color:#9a92bb;display:block;margin-top:8px}
+</style></head><body>
+<div id="setup">
+<h3>Live Chat Bubbles</h3>
+<label>TikTok username (no @)</label><input id="ttUser" autocomplete="off">
+<label>TikTok relay URL ({user} is replaced)</label><input id="ttUrl" placeholder="wss://your-relay.example/ws?user={user}">
+<label>YouTube video ID of your live</label><input id="ytVid" autocomplete="off">
+<label>YouTube Data API key</label><input id="ytKey" autocomplete="off">
+<button id="save">Save</button><span id="vrholder"></span>
+<small>Fill this in once in the browser, then press Enter VR. Connect from the in-VR menu.</small>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+/* ---------- settings ---------- */
+const DEF={ttUser:'',ttUrl:'',ytVid:'',ytKey:'',size:1,life:20,max:25,opacity:.9,text:1,accent:0,rise:.12,wobble:.05,sounds:1,vol:.5,counter:1,goal:10};
+const cfg=Object.assign({},DEF,JSON.parse(localStorage.getItem('vlcb')||'{}'));
+const persist=()=>localStorage.setItem('vlcb',JSON.stringify(cfg));
+for(const k of['ttUser','ttUrl','ytVid','ytKey']){const e=document.getElementById(k);e.value=cfg[k];}
+document.getElementById('save').onclick=()=>{for(const k of['ttUser','ttUrl','ytVid','ytKey'])cfg[k]=document.getElementById(k).value.trim();persist();};
+const ACCENTS=['#25f4ee','#fe2c55','#ffd23f','#7CFC8A','#c58bff'];
+
+/* ---------- state ---------- */
+const st={followers:0,tt:'off',yt:'off',paused:false,tab:'HOME',lobby:true};
+let ws=null,ytTimer=null,ytStop=false;
+const bubbles=[];
+
+/* ---------- three.js ---------- */
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(devicePixelRatio);renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+document.getElementById('vrholder').appendChild(VRButton.createButton(renderer)).id='vrbtn';
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x16121f);
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,50);camera.position.set(0,1.5,1.2);
+const rig=new THREE.Group();scene.add(rig);rig.add(camera);
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+
+/* ---------- menu (canvas texture) ---------- */
+const W=800,H=700,cv=document.createElement('canvas');cv.width=W;cv.height=H;const g=cv.getContext('2d');
+const tex=new THREE.CanvasTexture(cv);tex.colorSpace=THREE.SRGBColorSpace;
+const menu=new THREE.Mesh(new THREE.PlaneGeometry(.8,.7),new THREE.MeshBasicMaterial({map:tex,transparent:true}));
+menu.position.set(0,1.45,-.9);scene.add(menu);
+let hits=[];
+const TABS=['HOME','BUBBLE','STYLE','FX','EVENTS','TEST'];
+const STEP={BUBBLE:[['size','Bubble size',.5,2,.1],['life','Lifetime (s)',5,60,5],['max','Max bubbles',5,60,5]],
+ STYLE:[['opacity','Opacity',.3,1,.1],['text','Text size',.7,1.5,.1],['accent','Accent color',0,4,1]],
+ FX:[['rise','Rise speed',0,.5,.02],['wobble','Wobble',0,.2,.01]],
+ EVENTS:[['sounds','Event sounds',0,1,1],['vol','Volume',0,1,.1],['counter','Follower counter',0,1,1],['goal','Goal every',5,500,5]]};
+const fmt=(k,mn,mx,sp)=>mn===0&&mx===1&&sp===1?(cfg[k]?'ON':'OFF'):String(cfg[k]);
+function rr(x,y,w,h,r,fill,stroke){g.beginPath();g.roundRect(x,y,w,h,r);if(fill){g.fillStyle=fill;g.fill()}if(stroke){g.strokeStyle=stroke;g.lineWidth=2;g.stroke()}}
+function btn(x,y,w,h,label,fn,grad){const gr=g.createLinearGradient(x,0,x+w,0);gr.addColorStop(0,grad?'#f3578f':'#3b3558');gr.addColorStop(1,grad?'#a96be8':'#4a4470');
+ rr(x,y,w,h,h/2.4,gr,'#8f86bd');g.fillStyle='#fff';g.font='bold 22px monospace';g.textAlign='center';g.textBaseline='middle';g.fillText(label,x+w/2,y+h/2+1);hits.push({x,y,w,h,fn});}
+const dot={off:'#777',connecting:'#ffd23f',on:'#4cff7a',error:'#ff4d4d'};
+function draw(){hits=[];g.clearRect(0,0,W,H);
+ const bg=g.createLinearGradient(0,0,0,H);bg.addColorStop(0,'#6a5a98');bg.addColorStop(1,'#3a3355');rr(0,0,W,H,36,bg,'#8f86bd');
+ g.fillStyle='#111';g.beginPath();g.arc(62,62,34,0,7);g.fill();g.fillStyle='#fff';g.font='bold 36px sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText('♪',62,64);
+ g.textAlign='left';g.font='bold 40px monospace';g.fillStyle='#25f4ee';g.fillText('Live',110,50);g.fillStyle='#fe2c55';g.fillText('Bubbles',210,50);
+ g.font='16px monospace';g.fillStyle='#d8d2f0';g.fillText('in-VR menu',112,84);
+ rr(560,30,150,50,25,'#2c2748','#4cff7a');g.fillStyle='#4cff7a';g.beginPath();g.arc(588,55,9,0,7);g.fill();g.fillStyle='#fff';g.font='bold 20px monospace';g.fillText('MOD ON',608,56);
+ hits.push({x:560,y:30,w:150,h:50,fn:()=>{}});
+ let tx=14;for(const t of TABS){const w=t.length*16+28,a=t===st.tab;rr(tx,110,w,44,22,a?'#c9a6f5':'#4a4470','#8f86bd');g.fillStyle=a?'#1b1730':'#fff';g.font='bold 16px monospace';g.textAlign='center';g.fillText(t,tx+w/2,133);hits.push({x:tx,y:110,w,h:44,fn:()=>{st.tab=t}});tx+=w+8;}
+ g.textAlign='left';
+ if(st.tab==='HOME'){
+  row(180,'TikTok',st.tt,()=>st.tt==='on'?disconnect('tt'):connectTT());
+  row(250,'YouTube',st.yt,()=>st.yt==='on'?disconnect('yt'):connectYT());
+  btn(24,330,368,64,st.paused?'RESUME':'PAUSE',()=>st.paused=!st.paused);
+  btn(408,330,368,64,'CLEAR ALL',()=>clearAll(false));
+  btn(24,410,368,64,'POP ALL',()=>clearAll(true));
+  btn(408,410,368,64,'PIN NEWEST',()=>{const b=bubbles[bubbles.length-1];if(b)b.pin=!b.pin});
+  rr(24,500,752,52,16,'#443d63');g.fillStyle='#9ff0a8';g.font='20px monospace';g.fillText('Bubbles live: '+bubbles.length+'  ('+(st.paused?'paused':'running')+')',44,527);
+ }else if(st.tab==='TEST'){
+  btn(24,200,752,70,'SEND TEST BUBBLE',()=>addMsg('TestUser','look at this bubble float!','test'),true);
+  btn(24,290,368,64,'TEST FOLLOW',()=>handleEvent({type:'follow',nickname:'TestUser'}));
+  btn(408,290,368,64,'TEST GIFT',()=>handleEvent({type:'gift',nickname:'TestUser',gift:'Rose',count:3}));
+  btn(24,370,368,64,'TEST SHARE',()=>handleEvent({type:'share',nickname:'TestUser'}));
+  g.fillStyle='#d8d2f0';g.font='18px monospace';g.fillText('Emojis work in chat text too.',24,470);
+ }else{
+  let y=190;for(const [k,l,mn,mx,sp] of STEP[st.tab]){rr(24,y,752,70,18,'#443d63','#6b5f95');g.fillStyle='#fff';g.font='20px monospace';g.textAlign='left';g.fillText(l,44,y+36);
+   btn(520,y+10,60,50,'-',()=>{cfg[k]=+Math.max(mn,cfg[k]-sp).toFixed(2);persist()});
+   g.fillStyle='#fff';g.font='bold 22px monospace';g.textAlign='center';g.fillText(fmt(k,mn,mx,sp),630,y+36);
+   btn(676,y+10,60,50,'+',()=>{cfg[k]=+Math.min(mx,cfg[k]+sp).toFixed(2);persist()});y+=86;}
+ }
+ g.textAlign='left';tex.needsUpdate=true;}
+function row(y,label,state,fn){rr(24,y,752,60,18,'#443d63','#6b5f95');g.fillStyle=dot[state];g.beginPath();g.arc(52,y+30,9,0,7);g.fill();
+ g.fillStyle='#fff';g.font='bold 22px monospace';g.textAlign='left';g.fillText(label,76,y+31);g.fillStyle='#b9b1d9';g.font='16px monospace';g.fillText(state,190,y+32);
+ btn(540,y+8,224,44,state==='on'?'DISCONNECT':state==='connecting'?'...':'CONNECT',fn,true);}
+
+/* ---------- bubbles ---------- */
+function addMsg(name,text,src){
+ const c=document.createElement('canvas');const x=c.getContext('2d');const fs=34*cfg.text;x.font=`bold ${fs}px sans-serif`;
+ const words=text.slice(0,160).split(' ');const lines=[];let cur='';for(const w of words){const t=cur?cur+' '+w:w;if(x.measureText(t).width>520&&cur){lines.push(cur);cur=w}else cur=t}lines.push(cur);
+ c.width=600;c.height=Math.ceil(fs*(lines.length+1.6)+30);x.font=`bold ${fs}px sans-serif`;
+ x.fillStyle='rgba(30,26,48,'+cfg.opacity+')';x.beginPath();x.roundRect(4,4,c.width-8,c.height-8,40);x.fill();x.strokeStyle=ACCENTS[cfg.accent];x.lineWidth=5;x.stroke();
+ x.fillStyle=src==='yt'?'#ff6b6b':src==='gift'?'#ffd23f':ACCENTS[cfg.accent];x.textBaseline='top';x.fillText(name.slice(0,24),30,18);
+ x.fillStyle='#fff';lines.forEach((l,i)=>x.fillText(l,30,18+fs*(i+1.2)));
+ const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;const wm=.3*cfg.size;
+ const m=new THREE.Mesh(new THREE.PlaneGeometry(wm,wm*c.height/c.width),new THREE.MeshBasicMaterial({map:t,transparent:true,depthWrite:false}));
+ const a=(Math.random()-.5)*2.2;m.position.set(Math.sin(a)*1.1,.7+Math.random()*.5,-Math.cos(a)*1.1-.2);m.scale.setScalar(.01);scene.add(m);
+ bubbles.push({m,t,born:performance.now(),ph:Math.random()*6.3,pin:false,pop:0,s:0});
+ while(bubbles.length>cfg.max)kill(bubbles.shift());}
+function kill(b){scene.remove(b.m);b.t.dispose();b.m.material.dispose();b.m.geometry.dispose()}
+function clearAll(pop){if(pop)bubbles.forEach(b=>b.pop=performance.now());else{bubbles.forEach(kill);bubbles.length=0}}
+
+/* ---------- events, sounds, follower counter ---------- */
+let ac=null;const unlock=()=>{if(!ac){try{ac=new (window.AudioContext||window.webkitAudioContext)()}catch(e){}}if(ac&&ac.state==='suspended')ac.resume()};
+addEventListener('pointerdown',unlock);
+function beep(notes){if(!cfg.sounds||!ac)return;notes.forEach((f,i)=>{const o=ac.createOscillator(),v=ac.createGain(),t=ac.currentTime+i*.12;
+ o.type='sine';o.frequency.value=f;v.gain.setValueAtTime(cfg.vol*.4,t);v.gain.exponentialRampToValueAtTime(.001,t+.25);o.connect(v);v.connect(ac.destination);o.start(t);o.stop(t+.26)})}
+function handleEvent(d){
+ if(d.type==='follow'){st.followers++;addMsg('NEW FOLLOWER',d.nickname+' followed!','gift');beep([660,880]);
+  if(cfg.goal&&st.followers%cfg.goal===0){addMsg('CONGRATS','🎉 '+st.followers+' new followers! 🎉','gift');beep([523,659,784,1047])}}
+ else if(d.type==='gift'){addMsg(d.nickname,'sent '+(d.count>1?d.count+'x ':'')+d.gift+' 🎁','gift');beep([784,988,1319])}
+ else if(d.type==='share'){addMsg(d.nickname,'shared the live 🔁','ev');beep([587])}}
+const cc=document.createElement('canvas');cc.width=420;cc.height=170;const cg=cc.getContext('2d');
+const ctex=new THREE.CanvasTexture(cc);ctex.colorSpace=THREE.SRGBColorSpace;
+const counter=new THREE.Mesh(new THREE.PlaneGeometry(.3,.12),new THREE.MeshBasicMaterial({map:ctex,transparent:true}));
+counter.position.set(.62,1.7,-.9);counter.rotation.y=-.35;scene.add(counter);
+function drawCounter(){counter.visible=!!cfg.counter;if(!cfg.counter)return;cg.clearRect(0,0,420,170);
+ cg.fillStyle='rgba(30,26,48,.9)';cg.beginPath();cg.roundRect(4,4,412,162,36);cg.fill();cg.strokeStyle=ACCENTS[cfg.accent];cg.lineWidth=5;cg.stroke();
+ cg.textAlign='center';cg.fillStyle='#d8d2f0';cg.font='bold 28px monospace';cg.fillText('♥ NEW FOLLOWERS',210,50);
+ cg.fillStyle='#fff';cg.font='bold 72px monospace';cg.fillText(String(st.followers),210,125);ctex.needsUpdate=true}
+
+/* ---------- chat providers ---------- */
+function disconnect(k){if(k==='tt'){ws&&ws.close();ws=null}else{ytStop=true;clearTimeout(ytTimer)}st[k]='off'}
+function connectTT(){
+ if(!cfg.ttUser||!cfg.ttUrl){st.tt='error';return}
+ st.tt='connecting';try{ws=new WebSocket(cfg.ttUrl.replace('{user}',encodeURIComponent(cfg.ttUser)))}catch(e){st.tt='error';return}
+ ws.onopen=()=>st.tt='on';ws.onerror=()=>st.tt='error';ws.onclose=()=>{if(st.tt==='on')st.tt='off'};
+ ws.onmessage=ev=>{try{const j=JSON.parse(ev.data);const d=j.data||j;
+  const name=d.nickname||d.uniqueId||(d.user&&(d.user.nickname||d.user.uniqueId));const text=d.comment||d.message||d.text;
+  if(d.type)handleEvent(d);else if(name&&text)addMsg(name,text,'tt')}catch(e){}};}
+async function connectYT(){
+ if(!cfg.ytVid||!cfg.ytKey){st.yt='error';return}st.yt='connecting';ytStop=false;
+ try{const r=await fetch(`https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${cfg.ytVid}&key=${cfg.ytKey}`);
+  const j=await r.json();const id=j.items&&j.items[0]&&j.items[0].liveStreamingDetails&&j.items[0].liveStreamingDetails.activeLiveChatId;
+  if(!id)throw 0;st.yt='on';let page='',first=true;
+  const poll=async()=>{if(ytStop)return;let wait=5000;try{
+   const r=await fetch(`https://www.googleapis.com/youtube/v3/liveChat/messages?liveChatId=${id}&part=snippet,authorDetails&key=${cfg.ytKey}`+(page?`&pageToken=${page}`:''));
+   const d=await r.json();page=d.nextPageToken;wait=Math.max(d.pollingIntervalMillis||5000,3000);
+   if(!first)(d.items||[]).forEach(i=>{const t=i.snippet&&i.snippet.displayMessage;if(t)addMsg(i.authorDetails.displayName,t,'yt')});first=false;
+  }catch(e){}ytTimer=setTimeout(poll,wait)};poll();
+ }catch(e){st.yt='error'}}
+
+/* ---------- input: VR controllers + mouse/touch ---------- */
+const ray=new THREE.Raycaster(),tmp=new THREE.Matrix4();
+function press(o,d){ray.set(o,d);const h=ray.intersectObject(menu)[0];if(!h)return;
+ const px=h.uv.x*W,py=(1-h.uv.y)*H;for(const r of hits)if(px>=r.x&&px<=r.x+r.w&&py>=r.y&&py<=r.y+r.h){r.fn();break}}
+for(let i=0;i<2;i++){const c=renderer.xr.getController(i);rig.add(c);
+ c.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3(0,0,-1.5)]),new THREE.LineBasicMaterial({color:0xc58bff})));
+ c.addEventListener('selectstart',()=>{unlock();tmp.identity().extractRotation(c.matrixWorld);press(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld),new THREE.Vector3(0,0,-1).applyMatrix4(tmp))});}
+renderer.domElement.addEventListener('pointerdown',e=>{const v=new THREE.Vector2(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);
+ ray.setFromCamera(v,camera);press(ray.ray.origin,ray.ray.direction)});
+renderer.xr.addEventListener('sessionstart',()=>{document.getElementById('setup').style.display='none'});
+renderer.xr.addEventListener('sessionend',()=>{document.getElementById('setup').style.display=''});
+
+/* ---------- loop ---------- */
+let last=performance.now(),acc=0;
+renderer.setAnimationLoop(()=>{const now=performance.now(),dt=Math.min((now-last)/1000,.1);last=now;acc+=dt;
+ if(acc>.2){draw();drawCounter();acc=0}
+ for(let i=bubbles.length-1;i>=0;i--){const b=bubbles[i];const age=(now-b.born)/1000;
+  if(b.pop){const p=(now-b.pop)/250;b.m.scale.setScalar(Math.max(0,1+p*.5)*(1-p));if(p>=1){kill(b);bubbles.splice(i,1)}continue}
+  b.s=Math.min(1,b.s+dt*4);b.m.scale.setScalar(b.s);
+  if(!st.paused&&!b.pin){b.m.position.y+=cfg.rise*dt;b.m.position.x+=Math.sin(age*1.5+b.ph)*cfg.wobble*dt}
+  b.m.lookAt(renderer.xr.isPresenting?renderer.xr.getCamera().position:camera.position);
+  if(!b.pin&&age>cfg.life){b.pop=now}}
+ renderer.render(scene,camera)});
+draw();
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
+</script></body></html>
